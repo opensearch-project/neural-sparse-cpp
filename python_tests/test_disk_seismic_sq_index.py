@@ -40,10 +40,22 @@ class TestDiskSeismicSQ(DiskSeismicContract):
     # quantization adds noise, so a tight bound would flake.
     RECALL_FLOOR = 0.75
 
-    def params(self, cut=None, k_prime=None):
+    def params(self, cut=None, k_prime=None, rescore=None):
         cut = self.CUT if cut is None else cut
         k_prime = self.K_PRIME if k_prime is None else k_prime
-        return nsparse.DiskSeismicSQSearchParameters(VMIN, VMAX, cut, k_prime)
+        if rescore is None:
+            return nsparse.DiskSeismicSQSearchParameters(VMIN, VMAX, cut, k_prime)
+        return nsparse.DiskSeismicSQSearchParameters(VMIN, VMAX, cut, k_prime, rescore)
+
+    def test_parameters_take_keywords(self):
+        """The constructor keeps its keyword arguments, rescore= included."""
+        p = nsparse.DiskSeismicSQSearchParameters(vmin=0.0, vmax=3.0, cut=3, k_prime=50)
+        assert (p.vmin, p.vmax, p.cut, p.k_prime) == (0.0, 3.0, 3, 50)
+        assert p.rescore == nsparse.kAutoRescoreDepth
+        p = nsparse.DiskSeismicSQSearchParameters(
+            vmin=0.0, vmax=3.0, cut=3, k_prime=50, rescore=7
+        )
+        assert p.rescore == 7
 
     # --- quantization-specific ---
 

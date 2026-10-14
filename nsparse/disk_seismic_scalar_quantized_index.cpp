@@ -74,8 +74,9 @@ DiskSeismicScalarQuantizedIndex::DiskSeismicScalarQuantizedIndex(int dim)
 
 DiskSeismicScalarQuantizedIndex::DiskSeismicScalarQuantizedIndex(
     QuantizerType quantizer_type, float vmin, float vmax,
-    SeismicClusterParameters parameter, int dim)
-    : DiskSeismicIndexBase(dim, parameter), sq_(quantizer_type, vmin, vmax) {}
+    SeismicClusterParameters parameter, int dim, uint32_t inline_max_nnz)
+    : DiskSeismicIndexBase(dim, parameter, inline_max_nnz),
+      sq_(quantizer_type, vmin, vmax) {}
 
 size_t DiskSeismicScalarQuantizedIndex::code_element_size() const {
     return sq_.bytes_per_value();
@@ -154,7 +155,7 @@ DiskSeismicScalarQuantizedIndex* DiskSeismicScalarQuantizedIndex::mmap_index(
     const auto vmax = cursor.read_scalar<float>();
     index->sq_ = make_scalar_quantizer(sq_type, vmin, vmax);
 
-    index->load_mapped_payload(&cursor, std::move(mmap_file));
+    index->load_mapped_payload(&cursor, std::move(mmap_file), header.version);
     return index.release();
 }
 }  // namespace nsparse

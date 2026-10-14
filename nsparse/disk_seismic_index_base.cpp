@@ -32,15 +32,19 @@
 #include "nsparse/sparse_vectors.h"
 #include "nsparse/types.h"
 #include "nsparse/utils/checks.h"
-#include "nsparse/utils/ranker.h"
 #include "nsparse/utils/mmap_cursor.h"
 #include "nsparse/utils/mmap_file.h"
+#include "nsparse/utils/omp_exception.h"
+#include "nsparse/utils/ranker.h"
 
 namespace nsparse {
 
 DiskSeismicIndexBase::DiskSeismicIndexBase(int dim,
-                                           SeismicClusterParameters parameter)
-    : MmapIndex(dim), cluster_parameter_(parameter) {}
+                                           SeismicClusterParameters parameter,
+                                           uint32_t inline_max_nnz)
+    : MmapIndex(dim),
+      cluster_parameter_(parameter),
+      inline_max_nnz_(inline_max_nnz) {}
 
 void DiskSeismicIndexBase::add(idx_t n, const offset_t* indptr,
                                const term_t* indices, const float* values) {
@@ -74,6 +78,26 @@ auto DiskSeismicIndexBase::search(idx_t n, const offset_t* indptr,
                                   const term_t* indices, const float* values,
                                   int k, SearchParameters* search_parameters)
     -> pair_of_score_id_vectors_t {
+    // Validated before any early return, so a bad value fails the same way on
+    // every query and every index -- empty, exact-match, or truncated or not.
+    const detail::DiskSeismicCutBudget budget =
+        detail::resolve_cut_and_budget(search_parameters);
+    const int cut = budget.cut;
+    const int k_prime = budget.k_prime;
+    // k_prime is a block budget, not a document count: a block holds many docs,
+    // so k_prime < k is valid (a few blocks can still fill k, and a short-fall
+    // is padded like any under-budget search). Only a non-positive budget is
+    // rejected.
+    if (k_prime <= 0) {
+        throw std::invalid_argument(
+            "DiskSeismic index: k_prime (block budget) must be positive");
+    }
+    if (budget.rescore < 0) {
+        throw std::invalid_argument(
+            "DiskSeismic index: rescore (re-scoring depth) must be "
+            "non-negative");
+    }
+
     // Quit early when there is nothing to score: no vectors, no queries, or no
     // forward-vector source (fwd_ empty and vectors_ null — a corrupt or
     // uninitialized index).
@@ -127,19 +151,6 @@ auto DiskSeismicIndexBase::search(idx_t n, const offset_t* indptr,
         }
     }
 
-    const detail::DiskSeismicCutBudget budget =
-        detail::resolve_cut_and_budget(search_parameters);
-    const int cut = budget.cut;
-    const int k_prime = budget.k_prime;
-    // k_prime is a block budget, not a document count: a block holds many docs,
-    // so k_prime < k is valid (a few blocks can still fill k, and a short-fall
-    // is padded like any under-budget search). Only a non-positive budget is
-    // rejected.
-    if (k_prime <= 0) {
-        throw std::invalid_argument(
-            "DiskSeismic index: k_prime (block budget) must be positive");
-    }
-
     // Encode the whole query batch once at the stored width; a query's codes
     // start at query_batch + start * element_size.
     const size_t element_size = code_element_size();
@@ -156,11 +167,22 @@ auto DiskSeismicIndexBase::search(idx_t n, const offset_t* indptr,
     const detail::InlineForwardIndex* fwd =
         fwd_.num_blocks() > 0 ? &fwd_ : nullptr;
     const SparseVectors* vectors = fwd == nullptr ? vectors_.get() : nullptr;
+    // A truncated forward index makes block scores lower bounds, so the best
+    // candidates have to be scored again against the whole copies. Nothing to do
+    // when max_doc_nnz is 0 (including every pre-truncation file, which records
+    // 0) or for a fresh in-RAM build, whose vectors are the corpus itself.
+    const bool rescore_needed =
+        fwd != nullptr && fwd->max_doc_nnz() > 0 && doc_locators_ != nullptr;
+    const detail::FullVectorStore store =
+        rescore_needed ? full_vector_store() : detail::FullVectorStore{};
+    const int rescore_depth =
+        rescore_needed ? detail::resolve_rescore_depth(budget.rescore, k) : 0;
     const IDSelector* id_selector = search_parameters == nullptr
                                         ? nullptr
                                         : search_parameters->get_id_selector();
     const size_t dense_bytes = static_cast<size_t>(dimension_) * element_size;
 
+    detail::OmpExceptionCapture errors;
 #pragma omp parallel
     {
         // Per-thread scratch reused across the queries a thread handles: the
@@ -171,27 +193,37 @@ auto DiskSeismicIndexBase::search(idx_t n, const offset_t* indptr,
         visited.reserve(static_cast<size_t>(std::max(k, 1)) * 4096);
         std::vector<detail::BlockCandidate> candidates;
         std::vector<float> score_scratch;
+        // Per-thread, so the batched whole-vector resolve reuses its buffers
+        // across the queries this thread handles.
+        detail::RescorePass rescore{.store = store,
+                                    .depth = rescore_depth,
+                                    .scratch = {},
+                                    .slices = {}};
 
 #pragma omp for schedule(dynamic, 64)
         for (idx_t query_idx = 0; query_idx < n; ++query_idx) {
-            const offset_t start = indptr[query_idx];
-            const size_t len = indptr[query_idx + 1] - start;
-            const term_t* query_indices = indices + start;
-            const uint8_t* query_codes =
-                query_batch + static_cast<size_t>(start) * element_size;
-            const std::vector<term_t> cuts = detail::top_cut_tokens(
-                query_indices, query_codes, len, cut, element_size);
-            auto [scores, ids] = detail::block_budget_query(
-                dense.data(), element_size, visited, candidates, score_scratch,
-                query_indices, query_codes, len, cuts, k, k_prime,
-                clustered_inverted_lists, fwd, vectors, id_selector);
-            decode_scores(scores, search_parameters);
-            scores.resize(k, -1.0F);
-            ids.resize(k, detail::INVALID_IDX);
-            result_distances[query_idx] = std::move(scores);
-            result_labels[query_idx] = std::move(ids);
+            errors.run([&] {
+                const offset_t start = indptr[query_idx];
+                const size_t len = indptr[query_idx + 1] - start;
+                const term_t* query_indices = indices + start;
+                const uint8_t* query_codes =
+                    query_batch + static_cast<size_t>(start) * element_size;
+                const std::vector<term_t> cuts = detail::top_cut_tokens(
+                    query_indices, query_codes, len, cut, element_size);
+                auto [scores, ids] = detail::block_budget_query(
+                    dense.data(), element_size, visited, candidates,
+                    score_scratch, query_indices, query_codes, len, cuts, k,
+                    k_prime, clustered_inverted_lists, fwd, vectors,
+                    id_selector, rescore_needed ? &rescore : nullptr);
+                decode_scores(scores, search_parameters);
+                scores.resize(k, -1.0F);
+                ids.resize(k, detail::INVALID_IDX);
+                result_distances[query_idx] = std::move(scores);
+                result_labels[query_idx] = std::move(ids);
+            });
         }
     }
+    errors.rethrow();
     return {result_distances, result_labels};
 }
 
@@ -210,15 +242,21 @@ void DiskSeismicIndexBase::write_index(IOWriter* io_writer) {
     SparseVectors empty_vectors({.element_size = code_element_size(),
                                  .dimension = static_cast<size_t>(dimension_)});
     const SparseVectors& v = vectors_ != nullptr ? *vectors_ : empty_vectors;
-    detail::InlineForwardIndex forward(clustered_inverted_lists, v);
+    // One table, two readers: the inline writer needs it to leave exactly one
+    // copy of each doc whole, and the directory below persists it so search can
+    // find that copy again.
+    const std::vector<detail::DocLocator> locators = build_doc_locators(v);
+    detail::InlineForwardIndex forward(
+        clustered_inverted_lists, v, detail::InlineForwardIndex::kDefaultPageSize,
+        detail::InlineLayout::kPacked, inline_max_nnz_,
+        inline_max_nnz_ == 0 ? nullptr : &locators);
     forward.serialize(io_writer);
-    write_doc_directory(io_writer, v);
+    write_doc_directory(io_writer, v, locators);
 }
 
-void DiskSeismicIndexBase::write_doc_directory(
-    IOWriter* io_writer, const SparseVectors& vectors) const {
+auto DiskSeismicIndexBase::build_doc_locators(
+    const SparseVectors& vectors) const -> std::vector<detail::DocLocator> {
     const size_t num_docs = vectors.num_vectors();
-    const size_t element_size = vectors.get_element_size();
 
     // Default to remainder; the loop below overrides docs it finds in a block.
     std::vector<detail::DocLocator> locators(
@@ -226,7 +264,8 @@ void DiskSeismicIndexBase::write_doc_directory(
     std::vector<bool> covered(num_docs, false);
     // Must mirror InlineForwardIndex::write_body's block/slot iteration so the
     // recorded (posting_list, block, slot) match the blocks it writes.
-    // First occurrence wins; every copy of a doc's vector is identical.
+    // First occurrence wins; when nothing is truncated every copy of a doc's
+    // vector is identical, and when something is, this is the one left whole.
     for (size_t pl = 0; pl < clustered_inverted_lists.size(); ++pl) {
         const InvertedListClusters& list = clustered_inverted_lists[pl];
         const size_t n_clusters = list.cluster_size();
@@ -245,18 +284,34 @@ void DiskSeismicIndexBase::write_doc_directory(
             }
         }
     }
+    // Docs in no block get a remainder row, numbered in doc-id order --  the
+    // order write_doc_directory emits them in.
+    uint32_t remainder_row = 0;
+    for (size_t doc_id = 0; doc_id < num_docs; ++doc_id) {
+        if (!covered[doc_id]) {
+            locators[doc_id] = {detail::DocLocator::kRemainder, remainder_row,
+                                0};
+            ++remainder_row;
+        }
+    }
+    return locators;
+}
 
-    // Docs in no block, in doc-id order: keep their full vectors here and point
-    // the locator at the row.
+void DiskSeismicIndexBase::write_doc_directory(
+    IOWriter* io_writer, const SparseVectors& vectors,
+    const std::vector<detail::DocLocator>& locators) const {
+    const size_t num_docs = vectors.num_vectors();
+    const size_t element_size = vectors.get_element_size();
+
+    // The docs no block holds, in the doc-id order their rows were numbered in.
     SparseVectors remainder(
         {.element_size = element_size,
          .dimension = static_cast<size_t>(get_dimension())});
     const offset_t* indptr = vectors.indptr_data();
     const term_t* indices = vectors.indices_data();
     const uint8_t* values = vectors.values_data();
-    uint32_t remainder_row = 0;
     for (size_t doc_id = 0; doc_id < num_docs; ++doc_id) {
-        if (covered[doc_id]) {
+        if (locators[doc_id].posting_list != detail::DocLocator::kRemainder) {
             continue;
         }
         const offset_t start = indptr[doc_id];
@@ -266,8 +321,6 @@ void DiskSeismicIndexBase::write_doc_directory(
             row_indptr, 2, indices + start, nnz,
             values + static_cast<size_t>(start) * element_size,
             nnz * element_size);
-        locators[doc_id] = {detail::DocLocator::kRemainder, remainder_row, 0};
-        ++remainder_row;
     }
 
     // Aligned u64 doc count, then the locator array, then the remainder
@@ -291,7 +344,8 @@ void DiskSeismicIndexBase::read_index(IOReader* /*io_reader*/,
 }
 
 void DiskSeismicIndexBase::load_mapped_payload(MmapCursor* cursor,
-                                               MmapFile&& mapped) {
+                                               MmapFile&& mapped,
+                                               uint32_t format_version) {
     // Same order write_index wrote them (past any extra header the caller
     // already consumed): doc count, summaries, inline forward.
     num_vectors_ = cursor->read_scalar<uint64_t>();
@@ -299,6 +353,9 @@ void DiskSeismicIndexBase::load_mapped_payload(MmapCursor* cursor,
     inv_list_writer.mmap_deserialize(cursor);
     detail::InlineForwardIndex forward;
     forward.mmap_deserialize(cursor);
+    if (format_version < 2) {
+        forward.ignore_max_doc_nnz();
+    }
 
     clustered_inverted_lists = std::move(inv_list_writer.release());
     fwd_ = std::move(forward);
@@ -315,6 +372,16 @@ void DiskSeismicIndexBase::load_mapped_payload(MmapCursor* cursor,
     doc_locators_ = cursor->read_array<detail::DocLocator>(num_locators);
     num_locators_ = num_locators;
     remainder_.mmap_deserialize(cursor);
+    // Only a truncated index reads the table on every query (its second pass);
+    // otherwise only the <= k exact path does, and resolve_doc checks each
+    // locator it uses. The table is ~12 B per doc, read once front to back, so
+    // let the kernel read ahead instead of faulting it in a page at a time.
+    if (fwd_.max_doc_nnz() > 0) {
+        mapped.read_sequentially(
+            reinterpret_cast<const uint8_t*>(doc_locators_),
+            num_locators_ * sizeof(detail::DocLocator),
+            [this] { validate_doc_locators(); });
+    }
 
     // Now that the summaries and forward index are populated (still borrowing
     // from `mapped`, which is alive here), let the concrete index reject a
@@ -326,29 +393,34 @@ void DiskSeismicIndexBase::load_mapped_payload(MmapCursor* cursor,
     index_mapping_ = std::move(mapped);
 }
 
-auto DiskSeismicIndexBase::get_doc(idx_t doc_id, size_t element_size) const
-    -> DocSlice {
-    const detail::DocLocator loc = doc_locators_[doc_id];
-    if (loc.posting_list == detail::DocLocator::kRemainder) {
-        if (loc.block >= remainder_.num_vectors()) {
-            throw std::runtime_error(
-                "DiskSeismic exact match: remainder locator out of range");
+void DiskSeismicIndexBase::validate_doc_locators() const {
+    // Directory-only: confirming each slot holds its doc would read every
+    // block, so resolve_doc / doc_slice check that per resolve instead.
+    const size_t remainder_rows = remainder_.num_vectors();
+    for (uint64_t doc_id = 0; doc_id < num_locators_; ++doc_id) {
+        const detail::DocLocator& locator = doc_locators_[doc_id];
+        if (locator.posting_list == detail::DocLocator::kRemainder) {
+            if (locator.block >= remainder_rows) {
+                throw std::runtime_error(
+                    "DiskSeismic index: remainder locator out of range");
+            }
+            continue;
         }
-        const offset_t* r_indptr = remainder_.indptr_data();
-        const offset_t r_start = r_indptr[loc.block];
-        return {remainder_.indices_data() + r_start,
-                remainder_.values_data() +
-                    static_cast<size_t>(r_start) * element_size,
-                static_cast<size_t>(r_indptr[loc.block + 1] - r_start)};
+        const detail::InlineDirEntry* entry =
+            fwd_.dir_entry(locator.posting_list, locator.block);
+        if (entry == nullptr || locator.slot >= entry->n_docs) {
+            throw std::runtime_error(
+                "DiskSeismic index: doc locator outside its block");
+        }
     }
-    const detail::BlockView bv = fwd_.block(loc.posting_list, loc.block);
-    if (bv.absent() || loc.slot >= bv.n_docs ||
-        bv.doc_ids[loc.slot] != static_cast<uint32_t>(doc_id)) {
-        throw std::runtime_error(
-            "DiskSeismic exact match: doc locator does not resolve to its doc");
-    }
-    return {bv.doc_comps(loc.slot), bv.doc_vals(loc.slot, element_size),
-            bv.nnz(loc.slot)};
+}
+
+auto DiskSeismicIndexBase::full_vector_store() const
+    -> detail::FullVectorStore {
+    return {.fwd = &fwd_,
+            .locators = doc_locators_,
+            .num_locators = num_locators_,
+            .remainder = &remainder_};
 }
 
 auto DiskSeismicIndexBase::exact_match_directory(
@@ -362,63 +434,70 @@ auto DiskSeismicIndexBase::exact_match_directory(
     const uint8_t* query_codes =
         encode_query(values, total_nnz, search_parameters, query_scratch);
     const std::vector<idx_t> ids = selector.ordered_ids();
+    const detail::FullVectorStore store = full_vector_store();
 
     std::vector<std::vector<float>> result_distances(n);
     std::vector<std::vector<idx_t>> result_labels(n);
     const size_t dense_bytes =
         static_cast<size_t>(get_dimension()) * element_size;
 
+    detail::OmpExceptionCapture errors;
 #pragma omp parallel
     {
         // Per-thread dense query buffer, cleared per query below.
         std::vector<uint8_t> dense(dense_bytes, 0);
 #pragma omp for schedule(dynamic, 64)
         for (idx_t query_idx = 0; query_idx < n; ++query_idx) {
-            const offset_t start = indptr[query_idx];
-            const size_t len =
-                static_cast<size_t>(indptr[query_idx + 1] - start);
-            const term_t* q_indices = indices + start;
-            const uint8_t* q_codes =
-                query_codes + static_cast<size_t>(start) * element_size;
-            for (size_t i = 0; i < len; ++i) {
-                std::copy_n(
-                    q_codes + i * element_size, element_size,
-                    dense.data() +
-                        static_cast<size_t>(q_indices[i]) * element_size);
-            }
-
-            detail::TopKHolder<idx_t> holder(k);
-            for (const idx_t doc_id : ids) {
-                if (doc_id < 0 ||
-                    static_cast<uint64_t>(doc_id) >= num_locators_) {
-                    continue;  // out-of-range member: nothing to score
+            errors.run([&] {
+                const offset_t start = indptr[query_idx];
+                const size_t len =
+                    static_cast<size_t>(indptr[query_idx + 1] - start);
+                const term_t* q_indices = indices + start;
+                const uint8_t* q_codes =
+                    query_codes + static_cast<size_t>(start) * element_size;
+                for (size_t i = 0; i < len; ++i) {
+                    std::copy_n(
+                        q_codes + i * element_size, element_size,
+                        dense.data() +
+                            static_cast<size_t>(q_indices[i]) * element_size);
                 }
-                const DocSlice doc = get_doc(doc_id, element_size);
-                // Dot the doc's slice against the dense query via a 2-entry
-                // indptr.
-                const offset_t slice_indptr[2] = {
-                    0, static_cast<offset_t>(doc.nnz)};
-                const float score = detail::compute_similarity(
-                    0, slice_indptr, doc.comps, doc.vals, dense.data(),
-                    element_size);
-                holder.add(score, doc_id);
-            }
 
-            // Decode before padding so the -1 pad is not decoded.
-            auto [scores, labels] = holder.top_k_items_descending();
-            decode_scores(scores, search_parameters);
-            scores.resize(k, -1.0F);
-            labels.resize(k, detail::INVALID_IDX);
+                detail::TopKHolder<idx_t> holder(k);
+                for (const idx_t doc_id : ids) {
+                    if (doc_id < 0 ||
+                        static_cast<uint64_t>(doc_id) >= num_locators_) {
+                        continue;  // out-of-range member: nothing to score
+                    }
+                    const detail::DocSlice doc =
+                        detail::resolve_doc(store, doc_id, element_size);
+                    // Dot the doc's slice against the dense query via a 2-entry
+                    // indptr.
+                    const offset_t slice_indptr[2] = {
+                        0, static_cast<offset_t>(doc.nnz)};
+                    const float score = detail::compute_similarity(
+                        0, slice_indptr, doc.comps, doc.vals, dense.data(),
+                        element_size);
+                    holder.add(score, doc_id);
+                }
 
-            for (size_t i = 0; i < len; ++i) {
-                std::fill_n(dense.data() + static_cast<size_t>(q_indices[i]) *
-                                               element_size,
-                            element_size, uint8_t{0});
-            }
-            result_distances[query_idx] = std::move(scores);
-            result_labels[query_idx] = std::move(labels);
+                // Decode before padding so the -1 pad is not decoded.
+                auto [scores, labels] = holder.top_k_items_descending();
+                decode_scores(scores, search_parameters);
+                scores.resize(k, -1.0F);
+                labels.resize(k, detail::INVALID_IDX);
+
+                for (size_t i = 0; i < len; ++i) {
+                    std::fill_n(
+                        dense.data() +
+                            static_cast<size_t>(q_indices[i]) * element_size,
+                        element_size, uint8_t{0});
+                }
+                result_distances[query_idx] = std::move(scores);
+                result_labels[query_idx] = std::move(labels);
+            });
         }
     }
+    errors.rethrow();
     return {result_distances, result_labels};
 }
 

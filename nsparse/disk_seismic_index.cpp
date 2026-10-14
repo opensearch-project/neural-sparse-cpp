@@ -27,8 +27,9 @@ namespace nsparse {
 DiskSeismicIndex::DiskSeismicIndex(int dim)
     : DiskSeismicIndexBase(dim, detail::kDefaultSeismicClusterParams) {}
 
-DiskSeismicIndex::DiskSeismicIndex(int dim, SeismicClusterParameters parameter)
-    : DiskSeismicIndexBase(dim, parameter) {}
+DiskSeismicIndex::DiskSeismicIndex(int dim, SeismicClusterParameters parameter,
+                                   uint32_t inline_max_nnz)
+    : DiskSeismicIndexBase(dim, parameter, inline_max_nnz) {}
 
 size_t DiskSeismicIndex::code_element_size() const { return U32; }
 
@@ -58,7 +59,7 @@ DiskSeismicIndex* DiskSeismicIndex::mmap_index(const IndexHeader& header,
     cursor.skip(pos);
 
     // No extra header for the float index; the shared payload follows directly.
-    index->load_mapped_payload(&cursor, std::move(mmap_file));
+    index->load_mapped_payload(&cursor, std::move(mmap_file), header.version);
     return index.release();
 }
 }  // namespace nsparse
