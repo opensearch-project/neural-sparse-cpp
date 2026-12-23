@@ -34,6 +34,7 @@ set(NSPARSE_TEST_SRC
     seismic_common_test.cpp
     disk_seismic_index_test.cpp
     disk_seismic_scalar_quantized_index_test.cpp
+    disk_seismic_issue63_fixture_test.cpp
     seismic_index_test.cpp
     seismic_batched_build_test.cpp
     seismic_invlists_writer_test.cpp
@@ -69,6 +70,28 @@ target_link_libraries(nsparse_test PRIVATE
     OpenMP::OpenMP_CXX
     GTest::gtest_main
     absl::flat_hash_set
+)
+
+# Unpack the immutable historical Issue #63 fixtures into the build tree.
+find_program(GZIP_EXECUTABLE gzip REQUIRED)
+set(ISSUE63_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/issue63-fixture")
+file(MAKE_DIRECTORY "${ISSUE63_FIXTURE_DIR}")
+
+foreach(fixture_file fixture.dsei fixture.dssq queries.csr
+                     expected-dsei.txt expected-dssq.txt)
+    execute_process(
+        COMMAND "${GZIP_EXECUTABLE}" -dc
+                "${PROJECT_SOURCE_DIR}/tests/fixtures/issue63/${fixture_file}.gz"
+        OUTPUT_FILE "${ISSUE63_FIXTURE_DIR}/${fixture_file}"
+        RESULT_VARIABLE unpack_result
+    )
+    if(NOT unpack_result EQUAL 0)
+        message(FATAL_ERROR "Failed to unpack Issue #63 fixture: ${fixture_file}")
+    endif()
+endforeach()
+
+target_compile_definitions(nsparse_test PRIVATE
+    NSPARSE_ISSUE63_FIXTURE_DIR="${ISSUE63_FIXTURE_DIR}"
 )
 
 include(GoogleTest)
