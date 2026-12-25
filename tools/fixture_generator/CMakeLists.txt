@@ -1,0 +1,3 @@
+add_executable(fixture_generator generate.cpp)
+
+target_link_libraries(fixture_generator PRIVATE nsparse)

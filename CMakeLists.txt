@@ -41,6 +41,11 @@ option(NSPARSE_ENABLE_PYTHON "Build Python bindings" OFF)
 option(NSPARSE_ENABLE_GPU "Build GPU-accelerated index building via cuSPARSE" OFF)
 
 add_subdirectory(nsparse)
+option(NSPARSE_BUILD_FIXTURE_GENERATOR "Build CSR fixture generator" OFF)
+
+if(NSPARSE_BUILD_FIXTURE_GENERATOR)
+    add_subdirectory(tools/fixture_generator)
+endif()
 
 # Python bindings
 if(NSPARSE_ENABLE_PYTHON)
