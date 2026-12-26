@@ -72,22 +72,42 @@ target_link_libraries(nsparse_test PRIVATE
     absl::flat_hash_set
 )
 
-# Unpack the immutable historical Issue #63 fixtures into the build tree.
+# Unpack the immutable historical Issue #63 fixtures into the build tree and
+# verify their pinned SHA-256 hashes.
 find_program(GZIP_EXECUTABLE gzip REQUIRED)
 set(ISSUE63_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/issue63-fixture")
+
+set(ISSUE63_SHA256_fixture.dsei       a38e3ac6cf83513e22f374694b84a0884d9f416538106f7a20eb6d23282f5505)
+set(ISSUE63_SHA256_fixture.dssq       bce209ee070d44bc5cac92d3582147b1713a410e5063e5c3a4e4f84106577968)
+set(ISSUE63_SHA256_queries.csr        04a42ae878e2b4fcb4909c1f7535351d51bf9c75bc5d208064a4dfa451d99f0e)
+set(ISSUE63_SHA256_expected-dsei.txt  04882e0fe7d0b9052d3cceb430f5e7bb955d6a123cf7346555096d20095c686f)
+set(ISSUE63_SHA256_expected-dssq.txt  ae9f9287a7485bbc5757867071bcd12cb0355b84e9ad12e1b8ac0ad96585e978)
+
 file(MAKE_DIRECTORY "${ISSUE63_FIXTURE_DIR}")
 
 foreach(fixture_file fixture.dsei fixture.dssq queries.csr
                      expected-dsei.txt expected-dssq.txt)
+    set(fixture_gz
+        "${PROJECT_SOURCE_DIR}/tests/fixtures/issue63/${fixture_file}.gz")
+
     execute_process(
-        COMMAND "${GZIP_EXECUTABLE}" -dc
-                "${PROJECT_SOURCE_DIR}/tests/fixtures/issue63/${fixture_file}.gz"
+        COMMAND "${GZIP_EXECUTABLE}" -dc "${fixture_gz}"
         OUTPUT_FILE "${ISSUE63_FIXTURE_DIR}/${fixture_file}"
         RESULT_VARIABLE unpack_result
     )
     if(NOT unpack_result EQUAL 0)
         message(FATAL_ERROR "Failed to unpack Issue #63 fixture: ${fixture_file}")
     endif()
+
+    file(SHA256 "${ISSUE63_FIXTURE_DIR}/${fixture_file}" fixture_sha256)
+    if(NOT fixture_sha256 STREQUAL "${ISSUE63_SHA256_${fixture_file}}")
+        message(FATAL_ERROR
+            "Issue #63 fixture ${fixture_file} has SHA-256 ${fixture_sha256}, "
+            "not the pinned value. These fixtures are immutable.")
+    endif()
+
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${fixture_gz}")
 endforeach()
 
 target_compile_definitions(nsparse_test PRIVATE

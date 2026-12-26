@@ -58,15 +58,17 @@ neural-sparse-cpp requires C++20 and uses CMake as its build system. You will ne
 **Linux (Ubuntu/Debian)**
 ```bash
 sudo apt update
-sudo apt install -y g++ cmake libomp-dev swig libabsl-dev
+sudo apt install -y g++ cmake libomp-dev swig libabsl-dev gzip
 ```
 
 **macOS**
 ```bash
-brew install cmake libomp swig abseil
+brew install cmake libomp swig abseil gzip
 ```
 
 > Note: [Abseil](https://github.com/abseil/abseil-cpp) is an optional system dependency. If not found, CMake will automatically fetch it from GitHub during the build.
+
+> Note: `gzip` is required only when configuring with `NSPARSE_ENABLE_TESTS=ON`, to unpack the historical Issue #63 test fixtures.
 
 #### Python (Optional)
 
