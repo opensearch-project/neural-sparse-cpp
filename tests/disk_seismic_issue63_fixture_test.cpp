@@ -6,7 +6,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-
 #include <fstream>
 #include <memory>
 #include <string>
@@ -15,6 +14,7 @@
 #include "nsparse/disk_seismic_index.h"
 #include "nsparse/disk_seismic_scalar_quantized_index.h"
 #include "nsparse/index.h"
+#include "nsparse/id_selector.h"
 #include "nsparse/io/index_io.h"
 #include "nsparse/types.h"
 
@@ -37,30 +37,42 @@ struct ExpectedResults {
 FixtureCSR load_queries(const std::string& path) {
     std::ifstream in(path);
     EXPECT_TRUE(in.good()) << path;
+    if (!in.good()) return {};
 
     FixtureCSR csr;
     size_t nnz = 0;
-    in >> csr.n >> nnz;
 
+    if (!(in >> csr.n >> nnz)) return {};
     csr.indptr.resize(static_cast<size_t>(csr.n) + 1);
     csr.indices.resize(nnz);
     csr.values.resize(nnz);
 
-    for (auto& value : csr.indptr) in >> value;
-    for (auto& value : csr.indices) in >> value;
-    for (auto& value : csr.values) in >> value;
+    for (auto& value : csr.indptr) {
+        if (!(in >> value)) return {};
+    }
+    for (auto& value : csr.indices) {
+        if (!(in >> value)) return {};
+    }
+            for (auto& value : csr.values) {
+        if (!(in >> value)) return {};
+    }
 
-    EXPECT_TRUE(in.good() || in.eof());
+    EXPECT_EQ(csr.indptr.front(), 0);
+    EXPECT_EQ(csr.indptr.back(), nnz);
+
     return csr;
 }
 
 ExpectedResults load_expected(const std::string& path) {
     std::ifstream in(path);
     EXPECT_TRUE(in.good()) << path;
+    if (!in.good()) return {};
 
     size_t query_count = 0;
     ExpectedResults result;
-    in >> query_count >> result.k;
+
+    if (!(in >> query_count >> result.k)) return {};
+    if (result.k <= 0) return {};
 
     result.labels.resize(query_count);
     result.scores.resize(query_count);
@@ -69,12 +81,13 @@ ExpectedResults load_expected(const std::string& path) {
         for (int j = 0; j < result.k; ++j) {
             idx_t label;
             float score;
-            in >> label >> score;
+
+            if (!(in >> label >> score)) return {};
             result.labels[q].push_back(label);
             result.scores[q].push_back(score);
         }
     }
-    EXPECT_TRUE(in.good() || in.eof());
+
     return result;
 }
 
@@ -84,11 +97,20 @@ void check_historical_fixture(const std::string& index_file,
     const FixtureCSR queries = load_queries(dir + "/queries.csr");
     const ExpectedResults expected = load_expected(dir + "/" + expected_file);
 
+    ASSERT_GT(queries.n, 0);
+    ASSERT_EQ(queries.indptr.size(), static_cast<size_t>(queries.n) + 1);
+    ASSERT_EQ(queries.indices.size(), queries.values.size());
     ASSERT_EQ(queries.n, expected.labels.size());
+    ASSERT_EQ(expected.labels.size(), expected.scores.size());
 
-    std::string index_path = dir + "/" + index_file;
+    for (size_t q = 0; q < expected.labels.size(); ++q) {
+        ASSERT_EQ(expected.labels[q].size(), static_cast<size_t>(expected.k));
+        ASSERT_EQ(expected.scores[q].size(), static_cast<size_t>(expected.k));
+    }
+
+    const std::string index_path = dir + "/" + index_file;
     std::unique_ptr<Index> index(
-        read_index(index_path.data(), IndexIoFlag::kUseMmap));
+    read_index(const_cast<char*>(index_path.c_str()), IndexIoFlag::kUseMmap));
     ASSERT_NE(index, nullptr);
 
     const int k = expected.k;
@@ -106,8 +128,6 @@ void check_historical_fixture(const std::string& index_file,
         const size_t offset = static_cast<size_t>(q) * k;
         const float cutoff = expected.scores[q].back();
 
-        // Scores must agree rank-wise. IDs may differ only at the tied
-        // top-k boundary, so require all strictly-above-cutoff IDs.
         for (int j = 0; j < k; ++j) {
             EXPECT_NEAR(distances[offset + j], expected.scores[q][j],
                         tolerance)
@@ -140,4 +160,5 @@ TEST(DiskSeismicIssue63Fixture, ReadsHistoricalDssqV1) {
 }
 
 }  // namespace
+
 }  // namespace nsparse
